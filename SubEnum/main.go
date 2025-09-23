@@ -217,7 +217,6 @@ func checkSubdomain(subdomain string, wg *sync.WaitGroup, sem chan struct{}) {
 			}
 		}
 	}
-	// The problematic line "progressChan <- 1" has been removed.
 }
 
 func progressMonitor(totalSubdomains int, doneChan chan bool) {
@@ -257,7 +256,7 @@ func enumerate(domain string) error {
 		blue.Printf("\nTarget: %s\n", domain)
 		blue.Printf("Threads: %d\n", config.Threads)
 		blue.Printf("Timeout: %ds\n", config.Timeout)
-		blue.Printf("Wordlist: %d entries\n", len(wordlist))
+		// The line printing the wordlist count has been removed.
 		fmt.Println(strings.Repeat("─", 50))
 	}
 
@@ -304,13 +303,14 @@ func saveResults() error {
 
 	filename := config.Output
 	if filename == "" {
-		timestamp := time.Now().Format("20060102_150405")
-		cleanDomain := strings.ReplaceAll(config.Domain, ".", "_")
+		// New filename format logic
+		date := time.Now().Format("02_01_2006") // Format for DD_MM_YYYY
+		domain := config.Domain
 		ext := "csv"
 		if config.JSON {
 			ext = "json"
 		}
-		filename = fmt.Sprintf("subenum_%s_%s.%s", cleanDomain, timestamp, ext)
+		filename = fmt.Sprintf("%s_%s.%s", domain, date, ext)
 	}
 
 	file, err := os.Create(filename)
