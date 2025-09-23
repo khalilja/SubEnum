@@ -22,7 +22,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-const VERSION = "2.3.0" // Version updated
+const VERSION = "2.3.1" // Version updated for the fix
 const BANNER = `
 ███████╗██╗   ██╗██████╗ ███████╗███╗   ██╗██╗   ██╗███╗   ███╗
 ██╔════╝██║   ██║██╔══██╗██╔════╝████╗  ██║██║   ██║████╗ ████║
@@ -60,7 +60,7 @@ type Config struct {
 	JSON          bool
 	NoColor       bool
 	wildcardIPs   map[string]bool
-	wildcardMutex sync.RWMux
+	wildcardMutex sync.RWMutex // <-- THIS LINE IS FIXED
 }
 
 // Result structure updated to hold different record types
@@ -76,7 +76,7 @@ type CrtShEntry struct {
 
 var (
 	results    = make(map[string]Result)
-	resultsMux sync.RWMutex
+	resultsMux sync.Mutex
 	config     Config
 	startTime  time.Time
 	totalTried int64
@@ -88,11 +88,9 @@ var resolvers = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
 
 func init() {
 	seed, _ := rand.Int(rand.Reader, big.NewInt(time.Now().UnixNano()))
-	//lint:ignore SA1019 rand.Seed is deprecated, but we're using a crypto-safe seed value.
 	_ = seed
 }
 
-// --- NEW queryDnsRecords function ---
 func queryDnsRecords(domain string) (map[string][]string, error) {
 	records := make(map[string][]string)
 	queryTypes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX}
@@ -104,7 +102,7 @@ func queryDnsRecords(domain string) (map[string][]string, error) {
 		msg.SetQuestion(dns.Fqdn(domain), qType)
 		msg.RecursionDesired = true
 
-		r, _, err := client.Exchange(msg, resolvers[0]) // Simplified resolver choice
+		r, _, err := client.Exchange(msg, resolvers[0])
 		if err != nil || r == nil || r.Rcode != dns.RcodeSuccess {
 			continue
 		}
@@ -373,11 +371,13 @@ func saveResults() error {
 		for _, result := range sortedResults {
 			ips := append(result.Records["A"], result.Records["AAAA"]...)
 			for _, ip := range ips {
-				lines = append(lines, fmt.Sprintf("%s,%s", result.Subdomain, ip))
+				if net.ParseIP(ip).To4() != nil {
+					lines = append(lines, fmt.Sprintf("%s,%s", result.Subdomain, ip))
+				}
 			}
 		}
 		_, err = file.WriteString(strings.Join(lines, "\n"))
-	} else { // CSV is default
+	} else {
 		writer := csv.NewWriter(file)
 		defer writer.Flush()
 		writer.Write([]string{"Subdomain", "A/AAAA Records", "CNAME Records", "MX Records"})
@@ -421,9 +421,11 @@ func printSummary() {
 	if totalFound > 0 {
 		fmt.Println("DISCOVERED SUBDOMAINS:")
 		var sortedSubs []string
+		resultsMux.Lock()
 		for sub := range results {
 			sortedSubs = append(sortedSubs, sub)
 		}
+		resultsMux.Unlock()
 		sort.Strings(sortedSubs)
 		for _, sub := range sortedSubs {
 			result := results[sub]
@@ -451,7 +453,7 @@ func main() {
 	flag.BoolVar(&config.OutputTXT, "ot", false, "Output in TXT format (subdomain,ip)")
 	flag.IntVar(&config.Threads, "t", 100, "Number of concurrent threads")
 	flag.IntVar(&config.Timeout, "timeout", 5, "DNS timeout in seconds")
-	flag.BoolVar(&config.Verbose, "v", false, "Verbose output (not implemented in this version)")
+	flag.BoolVar(&config.Verbose, "v", false, "Verbose output (shows full DNS records)")
 	flag.BoolVar(&config.Silent, "s", false, "Silent mode")
 	flag.BoolVar(&config.JSON, "json", false, "Output in JSON format")
 	flag.BoolVar(&config.NoColor, "no-color", false, "Disable colored output")
