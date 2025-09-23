@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -19,7 +21,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-const VERSION = "2.0.0"
+const VERSION = "2.1.0" // Version updated
 const BANNER = `
 ███████╗██╗   ██╗██████╗ ███████╗███╗   ██╗██╗   ██╗███╗   ███╗
 ██╔════╝██║   ██║██╔══██╗██╔════╝████╗  ██║██║   ██║████╗ ████║
@@ -66,6 +68,11 @@ type Result struct {
 	Timestamp string   `json:"timestamp"`
 }
 
+// CrtShEntry for parsing JSON from crt.sh
+type CrtShEntry struct {
+	NameValue string `json:"name_value"`
+}
+
 // Global variables
 var (
 	results    = make(map[string]Result)
@@ -97,6 +104,66 @@ var resolvers = []string{
 func init() {
 	rand.Seed(time.Now().UnixNano())
 	color.NoColor = false
+}
+
+// --- NEW FUNCTION for Certificate Transparency Search ---
+func searchCrtSh(domain string) []string {
+	if !config.Silent {
+		blue.Println("[-] Searching Certificate Transparency logs (crt.sh)...")
+	}
+
+	url := fmt.Sprintf("https://crt.sh/?q=%%.%s&output=json", domain)
+	resp, err := http.Get(url)
+	if err != nil {
+		if !config.Silent {
+			red.Printf("[!] Could not fetch results from crt.sh: %v\n", err)
+		}
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		if !config.Silent {
+			red.Printf("[!] crt.sh returned a non-200 status code: %d\n", resp.StatusCode)
+		}
+		return nil
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		if !config.Silent {
+			red.Printf("[!] Could not read response body from crt.sh: %v\n", err)
+		}
+		return nil
+	}
+
+	var entries []CrtShEntry
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return nil // Often fails on empty results which is fine, so we fail silently.
+	}
+
+	foundSubdomains := make(map[string]bool)
+	for _, entry := range entries {
+		// crt.sh can have multiple domains in one entry, separated by newlines
+		names := strings.Split(entry.NameValue, "\n")
+		for _, name := range names {
+			// Remove wildcard prefixes
+			cleanName := strings.TrimPrefix(name, "*.")
+			if strings.Contains(cleanName, domain) {
+				foundSubdomains[cleanName] = true
+			}
+		}
+	}
+
+	var subdomains []string
+	for sub := range foundSubdomains {
+		subdomains = append(subdomains, sub)
+	}
+
+	if !config.Silent {
+		green.Printf("[-] Found %d unique subdomains from certificate logs.\n", len(subdomains))
+	}
+	return subdomains
 }
 
 func printBanner() {
@@ -246,33 +313,54 @@ func progressMonitor(totalSubdomains int, doneChan chan bool) {
 	}
 }
 
+// --- ENUMERATE FUNCTION has been updated ---
 func enumerate(domain string) error {
+	// --- Phase 1: Gather candidates from all sources ---
+	candidates := make(map[string]bool)
+
+	// Source 1: Certificate Transparency
+	crtshResults := searchCrtSh(domain)
+	for _, sub := range crtshResults {
+		candidates[sub] = true
+	}
+
+	// Source 2: Brute-force wordlist
 	wordlist, err := loadWordlist(config.Wordlist)
 	if err != nil && !config.Silent {
 		yellow.Printf("Warning: %v\n", err)
+	}
+	for _, word := range wordlist {
+		subdomain := fmt.Sprintf("%s.%s", word, domain)
+		candidates[subdomain] = true
+	}
+
+	// Convert map to slice for de-duplicated list
+	var finalCandidates []string
+	for sub := range candidates {
+		finalCandidates = append(finalCandidates, sub)
 	}
 
 	if !config.Silent {
 		blue.Printf("\nTarget: %s\n", domain)
 		blue.Printf("Threads: %d\n", config.Threads)
 		blue.Printf("Timeout: %ds\n", config.Timeout)
-		// The line printing the wordlist count has been removed.
+		blue.Printf("Total unique subdomains to check: %d\n", len(finalCandidates))
 		fmt.Println(strings.Repeat("─", 50))
 	}
 
+	// --- Phase 2: Resolve all unique candidates ---
 	startTime = time.Now()
-	totalSubdomains := len(wordlist)
+	totalToResolve := len(finalCandidates)
 
 	doneChan := make(chan bool)
 	if !config.Silent && !config.Verbose {
-		go progressMonitor(totalSubdomains, doneChan)
+		go progressMonitor(totalToResolve, doneChan)
 	}
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, config.Threads)
 
-	for _, word := range wordlist {
-		subdomain := fmt.Sprintf("%s.%s", word, domain)
+	for _, subdomain := range finalCandidates {
 		wg.Add(1)
 		sem <- struct{}{}
 		go checkSubdomain(subdomain, &wg, sem)
@@ -303,7 +391,6 @@ func saveResults() error {
 
 	filename := config.Output
 	if filename == "" {
-		// New filename format logic
 		date := time.Now().Format("02_01_2006") // Format for DD_MM_YYYY
 		domain := config.Domain
 		ext := "csv"
