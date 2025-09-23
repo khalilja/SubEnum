@@ -76,7 +76,7 @@ type CrtShEntry struct {
 
 var (
 	results    = make(map[string]Result)
-	resultsMux sync.Mutex
+	resultsMux sync.RWMutex
 	config     Config
 	startTime  time.Time
 	totalTried int64
