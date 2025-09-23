@@ -22,7 +22,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-const VERSION = "2.3.1" // Version updated for the fix
+const VERSION = "2.3.3" // Version updated for new format
 const BANNER = `
 ███████╗██╗   ██╗██████╗ ███████╗███╗   ██╗██╗   ██╗███╗   ███╗
 ██╔════╝██║   ██║██╔══██╗██╔════╝████╗  ██║██║   ██║████╗ ████║
@@ -60,10 +60,10 @@ type Config struct {
 	JSON          bool
 	NoColor       bool
 	wildcardIPs   map[string]bool
-	wildcardMutex sync.RWMutex // <-- THIS LINE IS FIXED
+	wildcardMutex sync.RWMutex
 }
 
-// Result structure updated to hold different record types
+// Result structure
 type Result struct {
 	Subdomain string              `json:"subdomain"`
 	Records   map[string][]string `json:"records"`
@@ -97,6 +97,12 @@ func queryDnsRecords(domain string) (map[string][]string, error) {
 	client := new(dns.Client)
 	client.Timeout = time.Duration(config.Timeout) * time.Second
 
+	uniqueRecords := make(map[string]map[string]bool)
+	uniqueRecords["A"] = make(map[string]bool)
+	uniqueRecords["AAAA"] = make(map[string]bool)
+	uniqueRecords["CNAME"] = make(map[string]bool)
+	uniqueRecords["MX"] = make(map[string]bool)
+
 	for _, qType := range queryTypes {
 		msg := new(dns.Msg)
 		msg.SetQuestion(dns.Fqdn(domain), qType)
@@ -110,14 +116,20 @@ func queryDnsRecords(domain string) (map[string][]string, error) {
 		for _, ans := range r.Answer {
 			switch rec := ans.(type) {
 			case *dns.A:
-				records["A"] = append(records["A"], rec.A.String())
+				uniqueRecords["A"][rec.A.String()] = true
 			case *dns.AAAA:
-				records["AAAA"] = append(records["AAAA"], rec.AAAA.String())
+				uniqueRecords["AAAA"][rec.AAAA.String()] = true
 			case *dns.CNAME:
-				records["CNAME"] = append(records["CNAME"], rec.Target)
+				uniqueRecords["CNAME"][rec.Target] = true
 			case *dns.MX:
-				records["MX"] = append(records["MX"], rec.Mx)
+				uniqueRecords["MX"][rec.Mx] = true
 			}
+		}
+	}
+
+	for recType, recMap := range uniqueRecords {
+		for rec, _ := range recMap {
+			records[recType] = append(records[recType], rec)
 		}
 	}
 
@@ -332,6 +344,7 @@ func enumerate(domain string) error {
 	return nil
 }
 
+// --- saveResults function updated for new TXT format ---
 func saveResults() error {
 	if len(results) == 0 && config.Output == "" {
 		return nil
@@ -367,17 +380,23 @@ func saveResults() error {
 		encoder.SetIndent("", "  ")
 		err = encoder.Encode(sortedResults)
 	} else if config.OutputTXT {
+		// New TXT output logic
 		var lines []string
+		lines = append(lines, "Subdomain,IPv4,CNAME") // Add a header row
 		for _, result := range sortedResults {
-			ips := append(result.Records["A"], result.Records["AAAA"]...)
-			for _, ip := range ips {
-				if net.ParseIP(ip).To4() != nil {
-					lines = append(lines, fmt.Sprintf("%s,%s", result.Subdomain, ip))
-				}
+			var ipv4, cname string
+			if len(result.Records["A"]) > 0 {
+				ipv4 = result.Records["A"][0] // Get the first IPv4 address
+			}
+			if len(result.Records["CNAME"]) > 0 {
+				cname = result.Records["CNAME"][0] // Get the first CNAME
+			}
+			if ipv4 != "" || cname != "" {
+				lines = append(lines, fmt.Sprintf("%s,%s,%s", result.Subdomain, ipv4, cname))
 			}
 		}
 		_, err = file.WriteString(strings.Join(lines, "\n"))
-	} else {
+	} else { // CSV is default
 		writer := csv.NewWriter(file)
 		defer writer.Flush()
 		writer.Write([]string{"Subdomain", "A/AAAA Records", "CNAME Records", "MX Records"})
@@ -450,7 +469,7 @@ func main() {
 	flag.StringVar(&config.Domain, "d", "", "Target domain (required)")
 	flag.StringVar(&config.Wordlist, "w", "", "Wordlist file")
 	flag.StringVar(&config.Output, "o", "", "Output file name")
-	flag.BoolVar(&config.OutputTXT, "ot", false, "Output in TXT format (subdomain,ip)")
+	flag.BoolVar(&config.OutputTXT, "ot", false, "Output in TXT format (Subdomain,IPv4,CNAME)")
 	flag.IntVar(&config.Threads, "t", 100, "Number of concurrent threads")
 	flag.IntVar(&config.Timeout, "timeout", 5, "DNS timeout in seconds")
 	flag.BoolVar(&config.Verbose, "v", false, "Verbose output (shows full DNS records)")
